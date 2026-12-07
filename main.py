@@ -1,6 +1,11 @@
 """
-Nashik Kumbh Sahayak 2027 — Central Sync Backend (Python FastAPI + SQLite + WebSocket)
-Syncs the Laptop Desktop Admin App with Pilgrim Laptop Browsers and Android Apps in real time.
+Nashik Kumbh Sahayak 2027 V3 — Central Sync Backend (Python FastAPI + SQLite + WebSocket)
+Features:
+- Crowd Zones & Google Maps Traffic Detection
+- Live Shahi Snan Ghat Gate Status (Open / Exit Only / Closed)
+- Official Bulletins
+- Lost & Found (Khoya-Paya) with Photos
+- Family Group Link (Create/Join Group, Live Location Sharing, Group Chat)
 """
 
 from contextlib import asynccontextmanager
@@ -9,6 +14,7 @@ from pathlib import Path
 import os
 import random
 import sqlite3
+import string
 from typing import List, Optional, Set
 
 import httpx
@@ -18,15 +24,23 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "kumbh_data.db"
+DB_PATH = BASE_DIR / "kumbh_v3_data.db"
 PILGRIM_HTML = BASE_DIR.parent / "pilgrim_app" / "www" / "index.html"
 
 DEFAULT_CROWD_ZONES = [
     ("ramkund", "Ramkund (Panchavati)", 20.0086, 73.7922, "Moderate", "Orange", "15-20 mins", "One-way entry via Malegaon Stand", "Google Maps Traffic Sync"),
     ("panchavati", "Panchavati & Kalaram Mandir", 20.0074, 73.7945, "Moderate", "Orange", "20-25 mins", "Pedestrian corridor active", "Google Maps Traffic Sync"),
-    ("tapovan", "Tapovan & Sadhugram", 19.9985, 73.8124, "Low", "Green", "5-10 mins", "Open movement", "Google Maps Traffic Sync"),
+    ("tapovan", "Tapovan & Sadhugram", 19.9985, 73.8124, "Low", "Green", "5-10 mins", "Open movement (Flat route)", "Google Maps Traffic Sync"),
     ("trimbakeshwar", "Trimbakeshwar Temple", 19.9322, 73.5307, "High", "Red", "45-60 mins", "Holding barricades active", "Google Maps Traffic Sync"),
-    ("godavari_ghats", "Godavari Ghats (Holkar Bridge)", 20.0055, 73.7905, "Low", "Green", "5-10 mins", "Wide steps open", "Google Maps Traffic Sync"),
+    ("godavari_ghats", "Godavari Ghats (Holkar Bridge)", 20.0055, 73.7905, "Low", "Green", "5-10 mins", "Wide steps & wheelchair ramp open", "Google Maps Traffic Sync"),
+]
+
+DEFAULT_GATES = [
+    ("gate_rk1", "Ramkund Entry Gate 1 (Malegaon Stand)", "Ramkund", "Open", "Smooth entry for pilgrims", "Synced"),
+    ("gate_rk2", "Ramkund Gate 2 (Vastrantar Side)", "Ramkund", "Exit Only", "Exit corridor only during peak Snan", "Synced"),
+    ("gate_km1", "Kalaram Mandir East Gate", "Panchavati", "Open", "Darshan queue moving steadily", "Synced"),
+    ("gate_gg1", "Holkar Bridge Senior & Wheelchair Gate", "Godavari Ghats", "Open", "Flat ramp access for elderly pilgrims", "Synced"),
+    ("gate_tb1", "Trimbakeshwar Kushavarta Main Gate", "Trimbakeshwar", "Closed", "Temporary crowd holding (reopens in 20 mins)", "Synced"),
 ]
 
 DEFAULT_ANNOUNCEMENTS = [
@@ -34,11 +48,20 @@ DEFAULT_ANNOUNCEMENTS = [
         "NTKMA-2027-01",
         "Amrut Snan Schedule",
         "Official Schedule",
-        "Simhastha Kumbh Mela 2027 - Official Amrut Snan Dates",
-        "Official Amrut Snan dates: 2 Aug 2027, 31 Aug 2027, and 11 Sept 2027 at Ramkund (Nashik) / 12 Sept 2027 at Trimbakeshwar.",
-        "Verified · Simhastha Mahakumbh Portal",
+        "Simhastha Kumbh Mela 2027 — Official Shahi / Amrut Snan Dates",
+        "Official Amrut Snan dates: 2 Aug 2027, 31 Aug 2027, and 11 Sept 2027 at Ramkund (Nashik) and 12 Sept 2027 at Trimbakeshwar.",
+        "Verified · NTKMA Portal",
         "Nashik-Trimbakeshwar Kumbh Mela Authority (NTKMA)",
-    )
+    ),
+    (
+        "NTKMA-2027-02",
+        "Pilgrim Services",
+        "Senior Citizen Advisory",
+        "Free E-Rickshaw Shuttles Active from Panchavati Parking P1 & Nimani",
+        "Battery-operated E-Rickshaws for senior citizens and differently-abled devotees operate every 5 minutes from Panchavati Parking P1 to Holkar Bridge Ramp.",
+        "Verified · NMC Transport",
+        "Nashik Municipal Corporation",
+    ),
 ]
 
 
@@ -61,6 +84,18 @@ def init_db() -> None:
                 trafficSignal TEXT NOT NULL,
                 waitEstimate TEXT NOT NULL,
                 flowDirection TEXT NOT NULL,
+                updatedAt TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ghat_gates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                zone TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL,
                 updatedAt TEXT NOT NULL
             )
             """
@@ -96,16 +131,37 @@ def init_db() -> None:
             )
             """
         )
-
-        count_zones = conn.execute("SELECT COUNT(*) FROM crowd_zones").fetchone()[0]
-        if count_zones == 0:
-            conn.executemany(
-                "INSERT INTO crowd_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                DEFAULT_CROWD_ZONES,
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS family_members (
+                group_code TEXT NOT NULL,
+                member_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                lat REAL NOT NULL,
+                lng REAL NOT NULL,
+                landmark TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (group_code, member_name)
             )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS family_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_code TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                time TEXT NOT NULL
+            )
+            """
+        )
 
-        count_ann = conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0]
-        if count_ann == 0:
+        if conn.execute("SELECT COUNT(*) FROM crowd_zones").fetchone()[0] == 0:
+            conn.executemany("INSERT INTO crowd_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", DEFAULT_CROWD_ZONES)
+        if conn.execute("SELECT COUNT(*) FROM ghat_gates").fetchone()[0] == 0:
+            conn.executemany("INSERT INTO ghat_gates VALUES (?, ?, ?, ?, ?, ?)", DEFAULT_GATES)
+        if conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0] == 0:
             conn.executemany(
                 "INSERT INTO announcements (id, category, priority, title, body, timestamp, authority) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 DEFAULT_ANNOUNCEMENTS,
@@ -120,20 +176,20 @@ def map_traffic_signal(signal: str) -> dict:
             "trafficSignal": "Red",
             "status": "High",
             "waitEstimate": "45-60 mins",
-            "flowDirection": "Heavy congestion on Google Maps - Holding barricades active",
+            "flowDirection": "Heavy congestion on Google Maps — Holding barricades active",
         }
     if s == "Orange":
         return {
             "trafficSignal": "Orange",
             "status": "Moderate",
             "waitEstimate": "15-25 mins",
-            "flowDirection": "Slow-moving Google Traffic - One-way pedestrian flow",
+            "flowDirection": "Slow-moving Google Traffic — One-way pedestrian flow",
         }
     return {
         "trafficSignal": "Green",
         "status": "Low",
         "waitEstimate": "5-10 mins",
-        "flowDirection": "Free-flowing Google Traffic - Open movement",
+        "flowDirection": "Free-flowing Google Traffic — Open movement",
     }
 
 
@@ -148,11 +204,14 @@ class ConnectionManager:
     def disconnect(self, ws: WebSocket) -> None:
         self.active.discard(ws)
 
-    async def broadcast_update(self, reason: str = "state_updated") -> None:
+    async def broadcast_update(self, reason: str = "state_updated", group_code: Optional[str] = None) -> None:
         dead: List[WebSocket] = []
+        payload = {"type": reason}
+        if group_code:
+            payload["group_code"] = group_code
         for ws in list(self.active):
             try:
-                await ws.send_json({"type": reason})
+                await ws.send_json(payload)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -168,7 +227,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Nashik Kumbh Sahayak 2027 Sync API", lifespan=lifespan)
+app = FastAPI(title="Nashik Kumbh Sahayak 2027 V3 Sync API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -181,6 +240,11 @@ app.add_middleware(
 
 class CrowdUpdate(BaseModel):
     trafficSignal: str
+
+
+class GateUpdate(BaseModel):
+    status: str
+    note: Optional[str] = None
 
 
 class AnnouncementCreate(BaseModel):
@@ -205,9 +269,23 @@ class LostFoundStatusUpdate(BaseModel):
     status: str
 
 
+class FamilyLocationUpdate(BaseModel):
+    member_name: str
+    role: str = "Family Member"
+    lat: float
+    lng: float
+    landmark: str = "Ramkund (Panchavati)"
+
+
+class FamilyMessageCreate(BaseModel):
+    sender: str
+    text: str
+
+
 def fetch_full_state() -> dict:
     with get_conn() as conn:
         zones = [dict(r) for r in conn.execute("SELECT * FROM crowd_zones").fetchall()]
+        gates = [dict(r) for r in conn.execute("SELECT * FROM ghat_gates").fetchall()]
         anns = [
             {k: r[k] for k in ("id", "category", "priority", "title", "body", "timestamp", "authority")}
             for r in conn.execute("SELECT * FROM announcements ORDER BY seq DESC").fetchall()
@@ -216,19 +294,19 @@ def fetch_full_state() -> dict:
             {k: r[k] for k in ("ticketId", "type", "zone", "title", "details", "photo", "reporter", "phone", "status", "time")}
             for r in conn.execute("SELECT * FROM lost_found ORDER BY seq DESC").fetchall()
         ]
-    return {"crowd_zones": zones, "announcements": anns, "lost_found": tickets}
+    return {"crowd_zones": zones, "ghat_gates": gates, "announcements": anns, "lost_found": tickets}
 
 
 @app.get("/")
 def serve_pilgrim_app():
     if PILGRIM_HTML.exists():
         return FileResponse(PILGRIM_HTML)
-    return {"status": "ok", "message": "Nashik Kumbh Sync API is running."}
+    return {"status": "ok", "message": "Nashik Kumbh Sahayak V3 Sync API is running."}
 
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "time": datetime.now().isoformat()}
+    return {"status": "ok", "version": "3.0", "time": datetime.now().isoformat()}
 
 
 @app.get("/api/state")
@@ -243,19 +321,8 @@ async def update_crowd_zone(zone_id: str, payload: CrowdUpdate):
     updated_at = f"Google Traffic ({mapped['trafficSignal']}) · {now_str}"
     with get_conn() as conn:
         cur = conn.execute(
-            """
-            UPDATE crowd_zones
-            SET status = ?, trafficSignal = ?, waitEstimate = ?, flowDirection = ?, updatedAt = ?
-            WHERE id = ?
-            """,
-            (
-                mapped["status"],
-                mapped["trafficSignal"],
-                mapped["waitEstimate"],
-                mapped["flowDirection"],
-                updated_at,
-                zone_id,
-            ),
+            "UPDATE crowd_zones SET status=?, trafficSignal=?, waitEstimate=?, flowDirection=?, updatedAt=? WHERE id=?",
+            (mapped["status"], mapped["trafficSignal"], mapped["waitEstimate"], mapped["flowDirection"], updated_at, zone_id),
         )
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Zone not found")
@@ -264,8 +331,29 @@ async def update_crowd_zone(zone_id: str, payload: CrowdUpdate):
     return fetch_full_state()
 
 
+@app.put("/api/gates/{gate_id}")
+async def update_ghat_gate(gate_id: str, payload: GateUpdate):
+    now_str = datetime.now().strftime("%I:%M %p")
+    status = payload.status.strip()
+    default_notes = {
+        "Open": "Entry open — smooth devotee flow",
+        "Exit Only": "Exit corridor only — use alternate entry gate",
+        "Closed": "Temporarily closed due to crowd holding",
+    }
+    note = payload.note.strip() if payload.note else default_notes.get(status, "Updated by Control Room")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE ghat_gates SET status=?, note=?, updatedAt=? WHERE id=?",
+            (status, note, f"Updated {now_str}", gate_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Gate not found")
+        conn.commit()
+    await manager.broadcast_update("gate_updated")
+    return fetch_full_state()
+
+
 async def detect_signal_from_google_routes(lat: float, lng: float, api_key: str) -> str:
-    """Calls Google Maps Routes API to compare traffic-aware duration vs static duration."""
     url = "https://routes.googleapis.com/directions/v2:computeRoutes"
     headers = {
         "Content-Type": "application/json",
@@ -319,26 +407,13 @@ async def detect_crowd_google():
                     signal = "Orange" if is_peak else "Green"
                 else:
                     signal = "Green"
-
             mapped = map_traffic_signal(signal)
             label = "Google API Traffic" if mode == "google_routes_api" else "Google Traffic Scan"
             conn.execute(
-                """
-                UPDATE crowd_zones
-                SET status = ?, trafficSignal = ?, waitEstimate = ?, flowDirection = ?, updatedAt = ?
-                WHERE id = ?
-                """,
-                (
-                    mapped["status"],
-                    mapped["trafficSignal"],
-                    mapped["waitEstimate"],
-                    mapped["flowDirection"],
-                    f"{label} · {now_str}",
-                    z["id"],
-                ),
+                "UPDATE crowd_zones SET status=?, trafficSignal=?, waitEstimate=?, flowDirection=?, updatedAt=? WHERE id=?",
+                (mapped["status"], mapped["trafficSignal"], mapped["waitEstimate"], mapped["flowDirection"], f"{label} · {now_str}", z["id"]),
             )
         conn.commit()
-
     await manager.broadcast_update("crowd_detected")
     return {"mode": mode, **fetch_full_state()}
 
@@ -372,22 +447,8 @@ async def create_lost_found(payload: LostFoundCreate):
     now_str = datetime.now().strftime("%I:%M %p")
     with get_conn() as conn:
         conn.execute(
-            """
-            INSERT INTO lost_found (ticketId, type, zone, title, details, photo, reporter, phone, status, time)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ticket_id,
-                payload.type,
-                payload.zone,
-                payload.title.strip(),
-                payload.details.strip(),
-                payload.photo,
-                payload.reporter or "Pilgrim",
-                payload.phone.strip(),
-                "ACTIVE SEARCH",
-                now_str,
-            ),
+            "INSERT INTO lost_found (ticketId, type, zone, title, details, photo, reporter, phone, status, time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ticket_id, payload.type, payload.zone, payload.title.strip(), payload.details.strip(), payload.photo, payload.reporter or "Pilgrim", payload.phone.strip(), "ACTIVE SEARCH", now_str),
         )
         conn.commit()
     await manager.broadcast_update("lost_found_created")
@@ -412,6 +473,68 @@ async def delete_lost_found(ticket_id: str):
         conn.commit()
     await manager.broadcast_update("lost_found_deleted")
     return fetch_full_state()
+
+
+# ------------------------------------------------------------------
+# FAMILY GROUP LINK: LIVE LOCATION & GROUP CHAT
+# ------------------------------------------------------------------
+@app.post("/api/family/create")
+def create_family_group():
+    code = "KUMBH-" + "".join(random.choices(string.digits, k=4))
+    return {"group_code": code}
+
+
+def fetch_family_group(group_code: str) -> dict:
+    code = group_code.strip().upper()
+    with get_conn() as conn:
+        members = [dict(r) for r in conn.execute("SELECT * FROM family_members WHERE group_code = ?", (code,)).fetchall()]
+        msgs = [
+            {k: r[k] for k in ("sender", "text", "time")}
+            for r in conn.execute("SELECT * FROM family_messages WHERE group_code = ? ORDER BY seq ASC LIMIT 100", (code,)).fetchall()
+        ]
+    return {"group_code": code, "members": members, "messages": msgs}
+
+
+@app.get("/api/family/{group_code}")
+def get_family_group(group_code: str):
+    return fetch_family_group(group_code)
+
+
+@app.post("/api/family/{group_code}/location")
+async def update_family_location(group_code: str, payload: FamilyLocationUpdate):
+    code = group_code.strip().upper()
+    now_str = datetime.now().strftime("%I:%M %p")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO family_members (group_code, member_name, role, lat, lng, landmark, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(group_code, member_name) DO UPDATE SET
+                role = excluded.role,
+                lat = excluded.lat,
+                lng = excluded.lng,
+                landmark = excluded.landmark,
+                updated_at = excluded.updated_at
+            """,
+            (code, payload.member_name.strip(), payload.role.strip(), payload.lat, payload.lng, payload.landmark.strip(), now_str),
+        )
+        conn.commit()
+    await manager.broadcast_update("family_updated", group_code=code)
+    return fetch_family_group(code)
+
+
+@app.post("/api/family/{group_code}/messages")
+async def post_family_message(group_code: str, payload: FamilyMessageCreate):
+    code = group_code.strip().upper()
+    now_str = datetime.now().strftime("%I:%M %p")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO family_messages (group_code, sender, text, time) VALUES (?, ?, ?, ?)",
+            (code, payload.sender.strip(), payload.text.strip(), now_str),
+        )
+        conn.commit()
+    await manager.broadcast_update("family_updated", group_code=code)
+    return fetch_family_group(code)
 
 
 @app.websocket("/ws")
