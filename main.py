@@ -28,11 +28,13 @@ DB_PATH = BASE_DIR / "kumbh_v3_data.db"
 PILGRIM_HTML = BASE_DIR.parent / "pilgrim_app" / "www" / "index.html"
 
 DEFAULT_CROWD_ZONES = [
-    ("ramkund", "Ramkund (Panchavati)", 20.0086, 73.7922, "Moderate", "Orange", "15-20 mins", "One-way entry via Malegaon Stand", "Google Maps Traffic Sync"),
-    ("panchavati", "Panchavati & Kalaram Mandir", 20.0074, 73.7945, "Moderate", "Orange", "20-25 mins", "Pedestrian corridor active", "Google Maps Traffic Sync"),
-    ("tapovan", "Tapovan & Sadhugram", 19.9985, 73.8124, "Low", "Green", "5-10 mins", "Open movement (Flat route)", "Google Maps Traffic Sync"),
-    ("trimbakeshwar", "Trimbakeshwar Temple", 19.9322, 73.5307, "High", "Red", "45-60 mins", "Holding barricades active", "Google Maps Traffic Sync"),
-    ("godavari_ghats", "Godavari Ghats (Holkar Bridge)", 20.0055, 73.7905, "Low", "Green", "5-10 mins", "Wide steps & wheelchair ramp open", "Google Maps Traffic Sync"),
+    ("ramkund", "Ramkund", 20.0086, 73.7922, "Moderate", "Orange", "15-20 mins", "One-way entry via Malegaon Stand", "Live Admin Sync"),
+    ("panchavati", "Panchavati", 20.0074, 73.7945, "Moderate", "Orange", "20-25 mins", "Pedestrian corridor active", "Live Admin Sync"),
+    ("kalaram", "Kalaram Mandir", 20.0094, 73.7966, "Low", "Green", "10-15 mins", "East Gate darshan smooth", "Live Admin Sync"),
+    ("tapovan", "Tapovan", 20.0029, 73.8162, "Low", "Green", "5-10 mins", "Open movement (Flat route)", "Live Admin Sync"),
+    ("godavari_ghats", "Godavari Ghat", 20.0055, 73.7905, "Low", "Green", "5-10 mins", "Wide steps & wheelchair ramp open", "Live Admin Sync"),
+    ("sadhugram", "Sadhugram", 20.0052, 73.8195, "Low", "Green", "5-10 mins", "Tent city & Bhandara open", "Live Admin Sync"),
+    ("trimbakeshwar", "Trimbakeshwar Temple", 19.9322, 73.5307, "High", "Red", "45-60 mins", "Holding barricades active", "Live Admin Sync"),
 ]
 
 DEFAULT_GATES = [
@@ -158,8 +160,7 @@ def init_db() -> None:
             """
         )
 
-        if conn.execute("SELECT COUNT(*) FROM crowd_zones").fetchone()[0] == 0:
-            conn.executemany("INSERT INTO crowd_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", DEFAULT_CROWD_ZONES)
+        conn.executemany("INSERT OR IGNORE INTO crowd_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", DEFAULT_CROWD_ZONES)
         if conn.execute("SELECT COUNT(*) FROM ghat_gates").fetchone()[0] == 0:
             conn.executemany("INSERT INTO ghat_gates VALUES (?, ?, ?, ?, ?, ?)", DEFAULT_GATES)
         if conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0] == 0:
