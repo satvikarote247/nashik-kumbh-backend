@@ -18,7 +18,7 @@ import string
 from typing import List, Optional, Set
 
 import httpx
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -68,6 +68,7 @@ DEFAULT_ANNOUNCEMENTS = [
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
 
@@ -227,7 +228,43 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Nashik Kumbh Sahayak 2027 V3 Sync API", lifespan=lifespan)
+
+import time
+from collections import defaultdict
+from fastapi import Header, Request
+
+# =========================================================================
+# SECURITY HARDENING (V4.2): Admin Key, Rate Limiter, Headers & WAL Mode
+# =========================================================================
+ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "").strip()
+MIN_APP_VERSION = os.environ.get("MIN_APP_VERSION", "4.2").strip()
+LATEST_APP_VERSION = os.environ.get("LATEST_APP_VERSION", "4.2").strip()
+APP_UPDATE_URL = os.environ.get("APP_UPDATE_URL", "https://github.com/satvikarote247/nashik-kumbh-pilgrim-app/releases").strip()
+SECURITY_NOTICE = os.environ.get("SECURITY_NOTICE", "").strip()
+
+_RATE_BUCKETS = defaultdict(list)
+
+def check_rate_limit(ip: str, bucket: str, limit: int, window_sec: int = 60):
+    now = time.time()
+    key = f"{bucket}:{ip}"
+    hits = [t for t in _RATE_BUCKETS[key] if now - t < window_sec]
+    if len(hits) >= limit:
+        raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
+    hits.append(now)
+    _RATE_BUCKETS[key] = hits
+
+def require_admin_key(x_admin_key: Optional[str] = Header(default=None)):
+    """Enforces X-Admin-Key whenever ADMIN_API_KEY env var is configured on Render."""
+    if ADMIN_API_KEY and x_admin_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid or missing X-Admin-Key")
+
+_hide_docs = os.environ.get("DISABLE_DOCS", "0") == "1"
+app = FastAPI(
+    title="Nashik Kumbh Sahayak 2027 V4.2 Secure API",
+    lifespan=lifespan,
+    docs_url=None if _hide_docs else "/docs",
+    redoc_url=None if _hide_docs else "/redoc",
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -236,6 +273,23 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+
+@app.middleware("http")
+async def security_headers_and_rate_limit(request: Request, call_next):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
+    path = request.url.path
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/"):
+        check_rate_limit(ip, "write", limit=20, window_sec=60)
+    elif path.startswith("/api/"):
+        check_rate_limit(ip, "read", limit=120, window_sec=60)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 
 class CrowdUpdate(BaseModel):
@@ -306,7 +360,16 @@ def serve_pilgrim_app():
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "version": "3.0", "time": datetime.now().isoformat()}
+    return {
+        "status": "ok",
+        "version": "4.2",
+        "min_version": MIN_APP_VERSION,
+        "latest_version": LATEST_APP_VERSION,
+        "update_url": APP_UPDATE_URL,
+        "security_notice": SECURITY_NOTICE,
+        "admin_protected": bool(ADMIN_API_KEY),
+        "time": datetime.now().isoformat(),
+    }
 
 
 @app.get("/api/state")
@@ -315,7 +378,7 @@ def get_state():
 
 
 @app.put("/api/crowd/{zone_id}")
-async def update_crowd_zone(zone_id: str, payload: CrowdUpdate):
+async def update_crowd_zone(zone_id: str, payload: CrowdUpdate, _admin=Depends(require_admin_key)):
     mapped = map_traffic_signal(payload.trafficSignal)
     now_str = datetime.now().strftime("%I:%M %p")
     updated_at = f"Google Traffic ({mapped['trafficSignal']}) · {now_str}"
@@ -419,7 +482,7 @@ async def detect_crowd_google():
 
 
 @app.post("/api/announcements")
-async def create_announcement(payload: AnnouncementCreate):
+async def create_announcement(payload: AnnouncementCreate, _admin=Depends(require_admin_key)):
     ann_id = f"NTKMA-{random.randint(1000, 9999)}"
     ts = f"Published {datetime.now().strftime('%I:%M %p')}"
     with get_conn() as conn:
@@ -433,7 +496,7 @@ async def create_announcement(payload: AnnouncementCreate):
 
 
 @app.delete("/api/announcements/{ann_id}")
-async def delete_announcement(ann_id: str):
+async def delete_announcement(ann_id: str, _admin=Depends(require_admin_key)):
     with get_conn() as conn:
         conn.execute("DELETE FROM announcements WHERE id = ?", (ann_id,))
         conn.commit()
@@ -467,7 +530,7 @@ async def update_lost_found_status(ticket_id: str, payload: LostFoundStatusUpdat
 
 
 @app.delete("/api/lost-found/{ticket_id}")
-async def delete_lost_found(ticket_id: str):
+async def delete_lost_found(ticket_id: str, _admin=Depends(require_admin_key)):
     with get_conn() as conn:
         conn.execute("DELETE FROM lost_found WHERE ticketId = ?", (ticket_id,))
         conn.commit()
