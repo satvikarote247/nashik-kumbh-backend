@@ -1,10 +1,11 @@
 """
-Nashik Kumbh Sahayak 2027 V3 — Central Sync Backend (Python FastAPI + SQLite + WebSocket)
+Nashik Kumbh Sahayak 2027 V4.3 — Central Sync Backend (Python FastAPI + SQLite + WebSocket)
 Features:
 - Crowd Zones & Google Maps Traffic Detection
 - Live Shahi Snan Ghat Gate Status (Open / Exit Only / Closed)
 - Official Bulletins
 - Lost & Found (Khoya-Paya) with Photos
+- Important Kumbh Locations Directory (admin-managed, live-synced to app)
 - Family Group Link (Create/Join Group, Live Location Sharing, Group Chat)
 """
 
@@ -131,6 +132,24 @@ def init_db() -> None:
                 phone TEXT NOT NULL,
                 status TEXT NOT NULL,
                 time TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS locations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                subType TEXT NOT NULL,
+                lat REAL NOT NULL,
+                lng REAL NOT NULL,
+                area TEXT NOT NULL,
+                timings TEXT NOT NULL,
+                priceTag TEXT NOT NULL,
+                tip TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                updatedAt TEXT NOT NULL
             )
             """
         )
@@ -324,6 +343,24 @@ class LostFoundStatusUpdate(BaseModel):
     status: str
 
 
+class LocationUpsert(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "police"
+    subType: str = "Important Location"
+    lat: float
+    lng: float
+    area: str = "Nashik Road & CBS"
+    timings: str = "Open 24 Hours"
+    priceTag: str = "Free"
+    tip: str = ""
+    active: bool = True
+
+
+class LocationBulk(BaseModel):
+    locations: List[LocationUpsert]
+
+
 class FamilyLocationUpdate(BaseModel):
     member_name: str
     role: str = "Family Member"
@@ -350,6 +387,60 @@ def fetch_full_state() -> dict:
             for r in conn.execute("SELECT * FROM lost_found ORDER BY seq DESC").fetchall()
         ]
     return {"crowd_zones": zones, "ghat_gates": gates, "announcements": anns, "lost_found": tickets}
+
+
+def fetch_locations() -> list:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM locations ORDER BY category, name COLLATE NOCASE"
+        ).fetchall()
+    fields = ("id", "name", "category", "subType", "lat", "lng", "area", "timings", "priceTag", "tip")
+    return [
+        {
+            **{k: r[k] for k in fields},
+            "active": bool(r["active"]),
+            "updatedAt": r["updatedAt"],
+        }
+        for r in rows
+    ]
+
+
+def upsert_location_row(conn: sqlite3.Connection, payload: LocationUpsert) -> str:
+    loc_id = (payload.id or f"loc_{random.randint(100000, 999999)}").strip()
+    updated_at = f"Synced {datetime.now().strftime('%I:%M %p')}"
+    conn.execute(
+        """
+        INSERT INTO locations (id, name, category, subType, lat, lng, area, timings, priceTag, tip, active, updatedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            category = excluded.category,
+            subType = excluded.subType,
+            lat = excluded.lat,
+            lng = excluded.lng,
+            area = excluded.area,
+            timings = excluded.timings,
+            priceTag = excluded.priceTag,
+            tip = excluded.tip,
+            active = excluded.active,
+            updatedAt = excluded.updatedAt
+        """,
+        (
+            loc_id,
+            payload.name.strip(),
+            payload.category.strip(),
+            payload.subType.strip(),
+            payload.lat,
+            payload.lng,
+            payload.area.strip(),
+            payload.timings.strip(),
+            payload.priceTag.strip(),
+            payload.tip.strip(),
+            1 if payload.active else 0,
+            updated_at,
+        ),
+    )
+    return loc_id
 
 
 @app.get("/")
@@ -537,6 +628,56 @@ async def delete_lost_found(ticket_id: str, _admin=Depends(require_admin_key)):
         conn.commit()
     await manager.broadcast_update("lost_found_deleted")
     return fetch_full_state()
+
+
+# ------------------------------------------------------------------
+# IMPORTANT KUMBH LOCATIONS DIRECTORY (ADMIN-MANAGED)
+# ------------------------------------------------------------------
+@app.get("/api/locations")
+def get_locations():
+    return fetch_locations()
+
+
+@app.post("/api/locations")
+async def upsert_location(payload: LocationUpsert, _admin=Depends(require_admin_key)):
+    with get_conn() as conn:
+        loc_id = upsert_location_row(conn, payload)
+        conn.commit()
+    await manager.broadcast_update("location_updated")
+    return {"id": loc_id, "locations": fetch_locations()}
+
+
+@app.post("/api/locations/bulk")
+async def bulk_upsert_locations(payload: LocationBulk, _admin=Depends(require_admin_key)):
+    if len(payload.locations) > 500:
+        raise HTTPException(status_code=400, detail="Bulk import limited to 500 locations")
+    with get_conn() as conn:
+        for loc in payload.locations:
+            upsert_location_row(conn, loc)
+        conn.commit()
+    await manager.broadcast_update("location_updated")
+    return {"count": len(payload.locations), "locations": fetch_locations()}
+
+
+@app.put("/api/locations/{loc_id}")
+async def update_location(loc_id: str, payload: LocationUpsert, _admin=Depends(require_admin_key)):
+    payload.id = loc_id
+    with get_conn() as conn:
+        upsert_location_row(conn, payload)
+        conn.commit()
+    await manager.broadcast_update("location_updated")
+    return {"id": loc_id, "locations": fetch_locations()}
+
+
+@app.delete("/api/locations/{loc_id}")
+async def delete_location(loc_id: str, _admin=Depends(require_admin_key)):
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM locations WHERE id = ?", (loc_id,))
+        conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Location not found")
+    await manager.broadcast_update("location_updated")
+    return {"deleted": loc_id, "locations": fetch_locations()}
 
 
 # ------------------------------------------------------------------
